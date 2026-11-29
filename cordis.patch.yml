@@ -5,5 +5,3 @@
       name: dsh-headroom-fit
       config:
         enabled: true
-        # 派生预设的 id 后缀：standard -> standard+
-        derivedSuffix: "+"
