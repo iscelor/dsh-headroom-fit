@@ -44,18 +44,19 @@ function harness({ backend = STOCK, cloud = false, window = 131072, output = 163
   const disp = []
   const reg = fakeRegistry()
   let ready = true
+  // 真实 loader 里 Entry.options 是稳定引用，每次 entries() 返回同一批对象。
+  // 测试也必须这样，否则原地改声明会被下一次调用覆盖掉。
+  const entries = [
+    { options: { id: 'llm', name: '@deepseek-ai/dsh-llm-pi-ai', config: { providers: { strata: { baseURL: 'http://127.0.0.1:8080/v1' } } } } },
+    preset(backend),
+  ]
   const ctx = {
     logger: { info() {}, warn() {}, error() {} },
     inject() {},
     effect(f) { const d = f(); if (typeof d === 'function') disp.push(d); return d },
     on() {}, off() {},
     agentPresets: reg,
-    loader: {
-      entries: () => ready ? [
-        { options: { id: 'llm', name: '@deepseek-ai/dsh-llm-pi-ai', config: { providers: { strata: { baseURL: 'http://127.0.0.1:8080/v1' } } } } },
-        preset(backend),
-      ] : [],
-    },
+    loader: { entries: () => (ready ? entries : []) },
     llm: {
       listProviders: () => cloud ? [{ id: 'strata' }, { id: 'workbuddy' }] : [{ id: 'strata' }],
       listModels: async (p) => p === 'strata' ? [{ id: 'local' }] : [{ id: 'deepseek-v4.1-flash' }],
@@ -64,7 +65,7 @@ function harness({ backend = STOCK, cloud = false, window = 131072, output = 163
         : { context: { contextWindow: 1000000 } },
     },
   }
-  return { ctx, reg, setReady(v) { ready = v }, dispose() { for (const d of disp) { try { d() } catch {} } } }
+  return { ctx, reg, entries, setReady(v) { ready = v }, dispose() { for (const d of disp) { try { d() } catch {} } } }
 }
 
 async function withProfile(fn) {
@@ -91,6 +92,38 @@ test('真实落地：注册的预设里带 modelPolicies', () => withProfile(asy
   assert.equal(p[0].provider, 'strata')
   assert.equal(p[0].headroomTokens, 9830)
   assert.equal(p[0].maxTokens, 16384, '摘要上限跟随路由输出预留')
+  h.dispose()
+}))
+
+test('改 loader 原始声明：运行时克隆的预设也能拿到策略', () => withProfile(async () => {
+  const h = harness()
+  mod.apply(h.ctx, {})
+  await tick(1500)
+
+  // dsh-inject 这类插件从 loader 的 options.config.plugins 克隆预设，
+  // 所以原始声明本身必须被改写，否则它克隆出来的副本没有 modelPolicies。
+  const entry = h.entries.find((e) => e.options?.id === 'preset-standard')
+  const group = entry.options.config.plugins.find((p) => p.name === 'cordis:group')
+  const mp = group?.config?.[0]?.config?.modelPolicies
+  assert.ok(Array.isArray(mp) && mp.length === 1, '原始声明必须带 modelPolicies')
+  assert.equal(mp[0].provider, 'strata')
+  assert.equal(mp[0].headroomTokens, 9830)
+  h.dispose()
+}))
+
+test('模拟 dsh-inject：从 loader 克隆后注册，也带策略', () => withProfile(async () => {
+  const h = harness()
+  mod.apply(h.ctx, {})
+  await tick(1500)
+
+  // 复刻 dsh-inject 的 declaredAgentPlugins：从 loader 读 standard 的 plugins
+  const entry = h.entries.find((e) => e.options?.id === 'preset-standard')
+  const cloned = structuredClone(entry.options.config.plugins)
+  await h.reg.register({ id: 'inject-companion', plugins: cloned })
+
+  const p = h.reg.policiesOf('inject-companion')
+  assert.ok(Array.isArray(p) && p.length === 1, 'inject-companion 这类克隆预设必须有策略')
+  assert.equal(p[0].headroomTokens, 9830)
   h.dispose()
 }))
 
