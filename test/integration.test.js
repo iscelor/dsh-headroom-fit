@@ -278,3 +278,26 @@ test('诊断文件内容可直接核对', async () => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('后端返回的每个 status 前端都有对应显示', async () => {
+  // 曾经漏了 cloud，导致云端行全部显示成「未知」。这条防止再漏。
+  const { readFileSync } = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const root = fileURLToPath(new URL('..', import.meta.url))
+
+  const clientSrc = readFileSync(root + 'lib/client.js', 'utf8')
+  const backSrc = readFileSync(root + 'lib/index.js', 'utf8') + readFileSync(root + 'lib/plan.js', 'utf8')
+
+  const metaBlock = clientSrc.slice(clientSrc.indexOf('var STATUS_META'), clientSrc.indexOf('function Source'))
+  const defined = [...metaBlock.matchAll(/^\s{6}(\w+):\s*\{/gm)].map(m => m[1])
+
+  const produced = new Set()
+  for (const m of backSrc.matchAll(/status:\s*'([a-z]+)'/g)) produced.add(m[1])
+  for (const m of backSrc.matchAll(/status = '([a-z]+)'/g)) produced.add(m[1])
+
+  for (const s of produced) {
+    assert.ok(defined.includes(s), `status "${s}" 在后端会返回，但前端 STATUS_META 没有对应项，会显示成「未知」`)
+  }
+  // 本地/云端标记必须渲染出来
+  assert.ok(/row\.isLocal\s*\?/.test(clientSrc), '模型列必须标出本地还是云端')
+})
