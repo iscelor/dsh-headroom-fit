@@ -152,6 +152,22 @@ test('改写覆盖所有预设，包括 inject 之类的运行时预设', async 
   h.disposeAll()
 })
 
+test('钩子挂在 internal/config 上，不是某个预设 id', async () => {
+  // 动态预设（inject-*）由 registry 建成 PresetTree extends EntryTree，
+  // 配置解析走 cordis fiber 的 internal/config waterfall，与来源树无关。
+  // 所以只要钩子挂在这个事件上，任何预设都会被覆盖——这条测试锁定该前提。
+  const h = harness()
+  const subscribed = []
+  h.ctx.on = (n, f, opts) => { subscribed.push({ n, opts }) }
+  mod.apply(h.ctx, {})
+  await tick(400)
+
+  const hook = subscribed.find(s => s.n === 'internal/config')
+  assert.ok(hook, '必须订阅 internal/config')
+  assert.deepEqual(hook.opts, { global: true }, '必须是 global，否则只能拦到自己 fiber 的配置')
+  h.disposeAll()
+})
+
 test('后端被 dsh-live-compact 换名后仍然工作', async () => {
   const h = harness({ backend: 'dsh-live-compact' })
   mod.apply(h.ctx, {})
