@@ -1,7 +1,7 @@
 {
   "name": "dsh-headroom-fit",
   "version": "0.2.0",
-  "description": "为 DeepSeek Harness 按每条路由的真实模型能力推导压缩余量（headroomTokens），派生带 modelPolicies 的预设，并在设置页展示每条路由实际生效的阈值。",
+  "description": "为 DeepSeek Harness 的本地模型按真实窗口重新计算压缩余量（headroomTokens），在预设加载时直接改写压缩配置，并在设置页展示每条路由的阈值。",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {

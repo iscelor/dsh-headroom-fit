@@ -168,19 +168,19 @@ test('钩子挂在 internal/config 上，不是某个预设 id', async () => {
   h.disposeAll()
 })
 
-test('后端被 dsh-live-compact 换名后仍然工作', async () => {
-  const h = harness({ backend: 'dsh-live-compact' })
+test('后端被其他压缩插件换名后仍然工作', async () => {
+  const h = harness({ backend: 'some-other-engine' })
   mod.apply(h.ctx, {})
   await tick(1200)
 
   const rep = mod.inspect()
   assert.equal(rep.error, null)
-  assert.equal(rep.applied[0].backend, 'dsh-live-compact')
+  assert.equal(rep.applied[0].backend, 'some-other-engine')
 
-  const input = [presetConfig('dsh-live-compact')]
+  const input = [presetConfig('some-other-engine')]
   const out = mod.rewriteNode(input)
   const cb = out[0].plugins[1].config[0]
-  assert.equal(cb.name, 'dsh-live-compact', '不改变后端是谁')
+  assert.equal(cb.name, 'some-other-engine', '不改变后端是谁')
   assert.equal(cb.config.modelPolicies.length, 1)
 
   h.disposeAll()
