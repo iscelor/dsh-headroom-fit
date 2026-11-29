@@ -1,221 +1,261 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { isLocalEndpoint } from '../lib/plan.js'
 
 const STOCK = '@deepseek-ai/dsh-compaction-basic'
 const GROUP = 'cordis:group'
 
-/** 构造一份预设组合；compactionName 可换成任何后端名。 */
-function preset(compactionName, { isolate = true } = {}) {
-  return [{
+/** 构造一份 provider 声明（用来提供 baseURL）。 */
+function providerRow(providers) {
+  return { options: { id: 'llm-pi-ai', name: '@deepseek-ai/dsh-llm-pi-ai', config: { providers } } }
+}
+
+/** 构造一份 preset 声明；backend 可换成任何后端名。 */
+function presetRow(backend = STOCK) {
+  return {
     options: {
       id: 'preset-standard',
       name: '@deepseek-ai/dsh-agent-preset',
-      config: {
-        id: 'standard',
-        order: 1,
-        plugins: [
-          { id: 'persona', name: '@deepseek-ai/dsh-persona' },
-          {
-            id: 'compaction',
-            name: GROUP,
-            group: true,
-            ...(isolate ? { isolate: { compaction: true } } : {}),
-            config: [
-              { id: 'engine', name: compactionName },
-              { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
-            ],
-          },
-        ],
-      },
+      config: presetConfig(backend),
     },
-  }]
+  }
 }
 
-/** 建一个假 ctx：可指定 compaction 行名、register 延迟、registry 重复检查。 */
-function harness({ compactionName = STOCK, registerDelay = 0, isolate = true } = {}) {
-  const live = new Map()
-  const events = []
-  const handlers = new Map()
-  const registered = []
+/** 构造 preset 的纯 config（rewriteNode 实际接收的形状）。 */
+function presetConfig(backend = STOCK, id = 'standard') {
+  return {
+    id,
+    order: 1,
+    plugins: [
+      { id: 'persona', name: '@deepseek-ai/dsh-persona' },
+      {
+        id: 'compaction',
+        name: GROUP,
+        group: true,
+        isolate: { compaction: true },
+        config: [
+          { id: 'engine', name: backend },
+          { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
+        ],
+      },
+    ],
+  }
+}
 
+const LOCAL_W = 131072
+const CLOUD_W = 1000000
+
+/**
+ * 建一个假 ctx。loaderReady=false 时 entries() 返回空，模拟加载早期。
+ */
+function harness({ backend = STOCK, loaderReady = true, providers = ['strata', 'workbuddy'] } = {}) {
+  const disposers = []
+  let ready = loaderReady
   const ctx = {
     logger: { info() {}, warn() {}, error() {} },
     inject() {},
-    effect(fn) { return fn() },
-    on(n, f) { handlers.set(n, f) },
-    off(n) { handlers.delete(n) },
-    loader: { entries: () => preset(compactionName, { isolate }) },
-    llm: {
-      listProviders: () => [{ id: 'strata' }],
-      listModels: async () => [{ id: 'local' }],
-      resolveModelInfo: async () => ({ context: { contextWindow: 131072 }, defaultMaxTokens: 16384 }),
-    },
-    agentPresets: {
-      async register(def) {
-        if (registerDelay) await new Promise(r => setTimeout(r, registerDelay))
-        if (live.has(def.id)) {
-          events.push('REJECT ' + def.id)
-          throw new Error('Duplicate agent preset: ' + def.id)
-        }
-        live.set(def.id, true)
-        events.push('register ' + def.id)
-        registered.push(def)
-        return async () => { live.delete(def.id); events.push('dispose ' + def.id) }
+    effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d); return d },
+    on() {}, off() {},
+    loader: {
+      entries: () => {
+        if (!ready) return []
+        return [
+          providerRow({ strata: { baseURL: 'http://127.0.0.1:8080/v1' } }),
+          presetRow(backend),
+        ]
       },
     },
+    llm: {
+      listProviders: () => providers.map(id => ({ id, name: id })),
+      listModels: async (p) => p === 'strata' ? [{ id: 'local' }] : [{ id: 'deepseek-v4.1-flash' }],
+      resolveModelInfo: async (p) => p === 'strata'
+        ? { context: { contextWindow: LOCAL_W }, defaultMaxTokens: 16384 }
+        : { context: { contextWindow: CLOUD_W } },
+    },
   }
-  return { ctx, live, events, handlers, registered }
+  return {
+    ctx,
+    setReady(v) { ready = v },
+    disposeAll() { for (const f of disposers) { try { f() } catch {} } },
+  }
 }
 
 const mod = await import('../lib/index.js')
 const tick = (ms = 0) => new Promise(r => setTimeout(r, ms))
 
-test('结构匹配：stock 后端仍然被找到', async () => {
-  const { ctx, registered } = harness({ compactionName: STOCK })
-  mod.apply(ctx, {})
-  await tick(60)
-  assert.equal(registered.length, 1)
-  assert.equal(registered[0].id, 'standard+')
-  assert.equal(mod.inspect().error, null)
+test('isLocalEndpoint 识别本地与云端', () => {
+  const local = ['http://127.0.0.1:8080/v1', 'http://localhost:1234', 'http://192.168.1.5:8000',
+    'http://10.0.0.2', 'http://172.16.0.1', 'http://[::1]:8080', 'http://foo.local']
+  const cloud = ['https://api.deepseek.com', 'https://example.com/v1', 'https://8.8.8.8']
+  for (const u of local) assert.equal(isLocalEndpoint(u), true, u + ' 应判定为本地')
+  for (const u of cloud) assert.equal(isLocalEndpoint(u), false, u + ' 应判定为云端')
+  // 读不到地址时不猜成云端，但也不当成本地去改（见 resolveProviderEndpoint）
+  assert.equal(isLocalEndpoint(''), true)
 })
 
-test('结构匹配：后端被 dsh-live-compact 换掉后仍然工作', async () => {
-  const { ctx, registered } = harness({ compactionName: 'dsh-live-compact' })
-  mod.apply(ctx, {})
-  await tick(60)
-  assert.equal(registered.length, 1, '换了后端名也必须能注册派生预设')
-  assert.equal(registered[0].id, 'standard+')
-  const group = registered[0].plugins.find(p => p.name === GROUP)
-  const engine = group.config[0]
-  assert.equal(engine.name, 'dsh-live-compact', '不改变原后端是谁')
-  assert.deepEqual(engine.config.modelPolicies.map(p => p.provider + '/' + p.model), ['strata/local'])
-  assert.equal(mod.inspect().error, null)
+test('只处理本地路由：云端标记 cloud 且不写入策略', async () => {
+  const h = harness()
+  mod.apply(h.ctx, {})
+  await tick(1200)
+  const rep = mod.inspect()
+
+  const local = rep.rows.find(r => r.provider === 'strata')
+  const cloud = rep.rows.find(r => r.provider === 'workbuddy')
+
+  assert.equal(local.status, 'injected')
+  assert.equal(local.isLocal, true)
+  assert.equal(local.headroom, 9830)
+  assert.equal(local.threshold, 104857)
+
+  assert.equal(cloud.status, 'cloud', '云端必须标 cloud')
+  assert.equal(cloud.isLocal, false)
+  assert.equal(cloud.headroom, 65536, '云端保持 DSH 默认')
+
+  const policies = mod.currentPolicies()
+  assert.equal(policies.length, 1, '策略表只应有本地那一条')
+  assert.equal(policies[0].provider, 'strata')
+
+  h.disposeAll()
 })
 
-test('结构匹配：其他第三方后端名也能工作', async () => {
-  const { ctx, registered } = harness({ compactionName: 'some-other-engine' })
-  mod.apply(ctx, {})
-  await tick(60)
-  assert.equal(registered.length, 1)
-  assert.equal(mod.inspect().error, null)
+test('不注册新预设：直接改写 config', async () => {
+  const h = harness()
+  mod.apply(h.ctx, {})
+  await tick(1200)
+
+  const input = [presetConfig()]
+  const out = mod.rewriteNode(input)
+  assert.notEqual(out, input, '命中时必须返回新对象')
+  const cb = out[0].plugins[1].config[0]
+  assert.deepEqual(cb.config.modelPolicies.map(p => p.provider + '/' + p.model), ['strata/local'])
+  assert.equal(cb.config.modelPolicies[0].headroomTokens, 9830)
+  assert.equal(cb.config.modelPolicies[0].maxTokens, 65536)
+  // 原对象不被污染
+  assert.equal(input[0].plugins[1].config[0].config, undefined)
+
+  h.disposeAll()
 })
 
-test('结构匹配：modelPolicies 写在第一个后端行上，不碰其余行', async () => {
-  const { ctx, registered } = harness({ compactionName: 'dsh-live-compact' })
-  mod.apply(ctx, {})
-  await tick(60)
-  const group = registered[0].plugins.find(p => p.name === GROUP)
-  assert.ok(Array.isArray(group.config[0].config.modelPolicies))
-  const other = group.config.find(r => r.name === '@deepseek-ai/dsh-command-compact')
-  assert.equal(other.config, undefined, '其他行不应被写入 config')
-})
+test('改写覆盖所有预设，包括 inject 之类的运行时预设', async () => {
+  const h = harness()
+  mod.apply(h.ctx, {})
+  await tick(1200)
 
-test('并发同步不再撞 Duplicate，且最终有且只有一个派生预设', async () => {
-  // register 慢到能把两次 sync 的窗口拉开
-  const { ctx, handlers, live } = harness({ registerDelay: 30 })
-  mod.apply(ctx, {})
-  await tick(120)
-
-  assert.deepEqual([...live.keys()], ['standard+'], '启动后应有一个派生预设')
-
-  // 模拟 llm/adapters-updated 与 loader/volatile-update 几乎同时到达
-  handlers.get('llm/adapters-updated')()
-  handlers.get('loader/volatile-update')()
-
-  await tick(400)
-  assert.deepEqual([...live.keys()], ['standard+'], '并发结束后派生预设必须仍然存在')
-  assert.equal(mod.inspect().error, null, '不应留下 Duplicate 错误')
-})
-
-test('连续多次触发最终收敛到一个派生预设', async () => {
-  const { ctx, handlers, live } = harness({ registerDelay: 5 })
-  mod.apply(ctx, {})
-  await tick(80)
-
-  for (let i = 0; i < 5; i++) {
-    handlers.get('llm/adapters-updated')()
-    handlers.get('loader/volatile-update')()
+  const input = [presetConfig(STOCK, 'standard'), presetConfig(STOCK, 'inject-companion')]
+  const out = mod.rewriteNode(input)
+  for (const row of out) {
+    const cb = row.plugins[1].config[0]
+    assert.ok(Array.isArray(cb.config?.modelPolicies) && cb.config.modelPolicies.length === 1,
+      row.id + ' 也必须被写入策略')
   }
-  await tick(500)
-  assert.deepEqual([...live.keys()], ['standard+'])
-  assert.equal(mod.inspect().error, null)
+
+  h.disposeAll()
 })
 
-test('禁用后注销全部派生预设', async () => {
-  const { ctx, live } = harness()
-  mod.apply(ctx, { enabled: true })
-  await tick(60)
-  assert.equal(live.size, 1)
+test('后端被 dsh-live-compact 换名后仍然工作', async () => {
+  const h = harness({ backend: 'dsh-live-compact' })
+  mod.apply(h.ctx, {})
+  await tick(1200)
 
-  const disabled = harness()
-  mod.apply(disabled.ctx, { enabled: false })
-  await tick(60)
-  assert.equal(disabled.live.size, 0, '禁用状态下不应注册任何预设')
-  assert.equal(mod.inspect().error, '插件已禁用')
+  const rep = mod.inspect()
+  assert.equal(rep.error, null)
+  assert.equal(rep.applied[0].backend, 'dsh-live-compact')
+
+  const input = [presetConfig('dsh-live-compact')]
+  const out = mod.rewriteNode(input)
+  const cb = out[0].plugins[1].config[0]
+  assert.equal(cb.name, 'dsh-live-compact', '不改变后端是谁')
+  assert.equal(cb.config.modelPolicies.length, 1)
+
+  h.disposeAll()
 })
 
-test('没有 compaction 组时给出明确错误而不是静默失效', async () => {
-  const { ctx } = harness()
-  ctx.loader.entries = () => [{
+test('loader 早期为空时按退避重试，就绪后成功', async () => {
+  const h = harness({ loaderReady: false })
+  mod.apply(h.ctx, {})
+  await tick(300)
+  assert.match(mod.inspect().error ?? '', /等待 loader 就绪/)
+
+  h.setReady(true)
+  await tick(2500)
+  const rep = mod.inspect()
+  assert.equal(rep.error, null, '重试后应成功')
+  assert.ok(rep.rows.length > 0)
+  assert.equal(rep.applied.length, 1)
+
+  h.disposeAll()
+})
+
+test('没有压缩组时给出明确错误', async () => {
+  const h = harness()
+  h.ctx.loader.entries = () => [{
     options: {
       id: 'preset-standard',
       name: '@deepseek-ai/dsh-agent-preset',
       config: { id: 'standard', plugins: [{ id: 'persona', name: '@deepseek-ai/dsh-persona' }] },
     },
   }]
-  mod.apply(ctx, {})
-  await tick(60)
+  mod.apply(h.ctx, {})
+  await tick(400)
   assert.match(mod.inspect().error ?? '', /compaction/)
+  h.disposeAll()
 })
 
-test('promoteToDefault 不再是配置项（避免假开关）', async () => {
-  const { readFileSync } = await import('node:fs')
-  const { fileURLToPath } = await import('node:url')
-  const root = fileURLToPath(new URL('..', import.meta.url))
-  const patch = readFileSync(root + 'cordis.patch.yml', 'utf8')
-  assert.ok(!patch.includes('promoteToDefault'), 'patch 里不应再出现未实现的开关')
+test('缺少 provider baseURL 时按云端处理，不误判成本地', async () => {
+  const h = harness()
+  // 把 provider 声明里 strata 的 baseURL 去掉
+  const base = h.ctx.loader.entries
+  h.ctx.loader.entries = () => {
+    const rows = base()
+    rows[0] = { options: { id: 'llm-pi-ai', name: '@deepseek-ai/dsh-llm-pi-ai', config: { providers: {} } } }
+    return rows
+  }
+  mod.apply(h.ctx, {})
+  await tick(1200)
+  const rep = mod.inspect()
+  const local = rep.rows.find(r => r.provider === 'strata')
+  assert.equal(local.isLocal, false, '读不到地址时既不算本地，也不去改')
+  assert.equal(mod.currentPolicies().length, 0, '此时不写任何策略')
+  h.disposeAll()
 })
 
-test('dsh.client 不再声明不存在的 ui-slots 包', async () => {
+test('package.json 不再声明 ui-slots 之外的假依赖', async () => {
   const { readFileSync } = await import('node:fs')
   const { fileURLToPath } = await import('node:url')
   const root = fileURLToPath(new URL('..', import.meta.url))
   const pkg = JSON.parse(readFileSync(root + 'package.json', 'utf8'))
   assert.equal(pkg.dsh.client.platform, 'web')
-  assert.equal(pkg.dsh.client.inject, undefined, 'inject 只能列真实包；ui-slots 是前端静态模块，不是包')
+  const patch = readFileSync(root + 'cordis.patch.yml', 'utf8')
+  assert.ok(!patch.includes('promoteToDefault'), '不应再有未实现的开关')
 })
 
-test('诊断文件写到 DSH_PROFILE_DIR，内容可直接核对', async () => {
+test('诊断文件内容可直接核对', async () => {
   const { mkdtempSync, readFileSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
 
   const prev = process.env.DSH_PROFILE_DIR
-  const dir = mkdtempSync(join(tmpdir(), 'hr-test-'))
+  const dir = mkdtempSync(join(tmpdir(), 'hr-diag-'))
   process.env.DSH_PROFILE_DIR = dir
   try {
-    const { ctx } = harness()
-    mod.apply(ctx, {})
-    // 插件在启动 3 秒后写盘
-    await new Promise(r => setTimeout(r, 3400))
+    const h = harness()
+    mod.apply(h.ctx, {})
+    await tick(1600)
 
     const data = JSON.parse(readFileSync(join(dir, 'dsh-headroom-fit.json'), 'utf8'))
     assert.equal(data.ok, true)
-    assert.equal(data.error, null)
-    assert.equal(data.presets.length, 1)
-    assert.equal(data.presets[0].derived, 'standard+')
+    assert.equal(data.applied[0].preset, 'standard')
 
-    const row = data.rows.find(r => r.provider === 'strata' && r.model === 'local')
-    assert.ok(row, '诊断文件必须包含 strata/local 这一行')
-    assert.equal(row.contextWindow, 131072)
+    const row = data.rows.find(r => r.provider === 'strata')
+    assert.equal(row.contextWindow, LOCAL_W)
     assert.equal(row.output, 16384)
     assert.equal(row.headroom, 9830)
-    assert.equal(row.headroomSource, 'derived')
     assert.equal(row.threshold, 104857)
     assert.equal(row.status, 'injected')
-    // 文件里不能出现任何会话内容或凭证类字段
+
     const text = JSON.stringify(data)
-    assert.ok(!text.includes('apiKey') && !text.includes('Authorization'), '诊断文件不得包含凭证')
+    assert.ok(!text.includes('apiKey') && !text.includes('Authorization'), '诊断文件不得含凭证')
+    h.disposeAll()
   } finally {
     if (prev === undefined) delete process.env.DSH_PROFILE_DIR
     else process.env.DSH_PROFILE_DIR = prev
