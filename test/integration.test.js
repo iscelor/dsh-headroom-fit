@@ -184,3 +184,41 @@ test('dsh.client 不再声明不存在的 ui-slots 包', async () => {
   assert.equal(pkg.dsh.client.platform, 'web')
   assert.equal(pkg.dsh.client.inject, undefined, 'inject 只能列真实包；ui-slots 是前端静态模块，不是包')
 })
+
+test('诊断文件写到 DSH_PROFILE_DIR，内容可直接核对', async () => {
+  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  const prev = process.env.DSH_PROFILE_DIR
+  const dir = mkdtempSync(join(tmpdir(), 'hr-test-'))
+  process.env.DSH_PROFILE_DIR = dir
+  try {
+    const { ctx } = harness()
+    mod.apply(ctx, {})
+    // 插件在启动 3 秒后写盘
+    await new Promise(r => setTimeout(r, 3400))
+
+    const data = JSON.parse(readFileSync(join(dir, 'dsh-headroom-fit.json'), 'utf8'))
+    assert.equal(data.ok, true)
+    assert.equal(data.error, null)
+    assert.equal(data.presets.length, 1)
+    assert.equal(data.presets[0].derived, 'standard+')
+
+    const row = data.rows.find(r => r.provider === 'strata' && r.model === 'local')
+    assert.ok(row, '诊断文件必须包含 strata/local 这一行')
+    assert.equal(row.contextWindow, 131072)
+    assert.equal(row.output, 16384)
+    assert.equal(row.headroom, 9830)
+    assert.equal(row.headroomSource, 'derived')
+    assert.equal(row.threshold, 104857)
+    assert.equal(row.status, 'injected')
+    // 文件里不能出现任何会话内容或凭证类字段
+    const text = JSON.stringify(data)
+    assert.ok(!text.includes('apiKey') && !text.includes('Authorization'), '诊断文件不得包含凭证')
+  } finally {
+    if (prev === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = prev
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
