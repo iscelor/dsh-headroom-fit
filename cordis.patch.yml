@@ -7,5 +7,3 @@
         enabled: true
         # 派生预设的 id 后缀：standard -> standard+
         derivedSuffix: "+"
-        # 派生预设是否自动成为新会话默认。false = 完全不动你的 selectedDefault。
-        promoteToDefault: false
