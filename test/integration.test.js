@@ -93,7 +93,7 @@ test('isLocalEndpoint 识别本地与云端', () => {
   assert.equal(isLocalEndpoint(''), true)
 })
 
-test('只处理本地路由：云端标记 cloud 且不写入策略', async () => {
+test('默认只处理本地：云端标 off 且不写入策略', async () => {
   const h = harness()
   mod.apply(h.ctx, {})
   await tick(1200)
@@ -104,11 +104,13 @@ test('只处理本地路由：云端标记 cloud 且不写入策略', async () =
 
   assert.equal(local.status, 'injected')
   assert.equal(local.isLocal, true)
+  assert.equal(local.selected, true, '本地默认勾选')
   assert.equal(local.headroom, 9830)
   assert.equal(local.threshold, 104857)
 
-  assert.equal(cloud.status, 'cloud', '云端必须标 cloud')
+  assert.equal(cloud.status, 'off', '云端默认不勾选')
   assert.equal(cloud.isLocal, false)
+  assert.equal(cloud.selected, false)
   assert.equal(cloud.headroom, 65536, '云端保持 DSH 默认')
 
   const policies = mod.currentPolicies()
@@ -289,15 +291,180 @@ test('后端返回的每个 status 前端都有对应显示', async () => {
   const backSrc = readFileSync(root + 'lib/index.js', 'utf8') + readFileSync(root + 'lib/plan.js', 'utf8')
 
   const metaBlock = clientSrc.slice(clientSrc.indexOf('var STATUS_META'), clientSrc.indexOf('function Source'))
-  const defined = [...metaBlock.matchAll(/^\s{6}(\w+):\s*\{/gm)].map(m => m[1])
+  const defined = [...metaBlock.matchAll(/^\s{6}"?([\w-]+)"?:\s*\{/gm)].map(m => m[1])
 
   const produced = new Set()
-  for (const m of backSrc.matchAll(/status:\s*'([a-z]+)'/g)) produced.add(m[1])
-  for (const m of backSrc.matchAll(/status = '([a-z]+)'/g)) produced.add(m[1])
+  for (const m of backSrc.matchAll(/status:\s*'([a-z-]+)'/g)) produced.add(m[1])
+  for (const m of backSrc.matchAll(/status = '([a-z-]+)'/g)) produced.add(m[1])
 
   for (const s of produced) {
     assert.ok(defined.includes(s), `status "${s}" 在后端会返回，但前端 STATUS_META 没有对应项，会显示成「未知」`)
   }
-  // 本地/云端标记必须渲染出来
   assert.ok(/row\.isLocal\s*\?/.test(clientSrc), '模型列必须标出本地还是云端')
+  assert.ok(/type:\s*"checkbox"/.test(clientSrc), '每行必须有勾选框')
+})
+
+test('isLocalEndpoint 不把域名误判成本地', () => {
+  // 早先版本用 startsWith('fd')/startsWith('10.') 判断，把这些域名判成了本地。
+  const mustBeCloud = [
+    'https://fdic.gov', 'https://fcbarcelona.com', 'https://fe80xample.com',
+    'https://10.example.com', 'https://127.example.com', 'https://fd-example.com/v1',
+    'https://192.168.example.com', 'https://api.deepseek.com', 'https://8.8.8.8',
+  ]
+  for (const u of mustBeCloud) assert.equal(isLocalEndpoint(u), false, u + ' 必须是云端')
+
+  const mustBeLocal = [
+    'http://127.0.0.1:8080', 'http://10.1.2.3', 'http://192.168.0.1',
+    'http://172.16.0.1', 'http://172.31.255.1', 'http://localhost:1234',
+    'http://app.localhost', 'http://box.local', 'http://169.254.1.1', 'http://[::1]:8080',
+  ]
+  for (const u of mustBeLocal) assert.equal(isLocalEndpoint(u), true, u + ' 必须是本地')
+})
+
+test('勾选状态：默认本地勾、云端不勾', async () => {
+  const h = harness()
+  mod.apply(h.ctx, {})
+  await tick(1200)
+  const rep = mod.inspect()
+
+  const local = rep.rows.find(r => r.provider === 'strata')
+  const cloud = rep.rows.find(r => r.provider === 'workbuddy')
+  assert.equal(local.selected, true, '本地默认勾选')
+  assert.equal(cloud.selected, false, '云端默认不勾')
+  assert.equal(local.status, 'injected')
+  assert.equal(cloud.status, 'off', '未勾选时不处理')
+  assert.equal(cloud.headroom, 65536, '未勾选时保持 DSH 默认')
+
+  h.disposeAll()
+})
+
+test('勾选表写入后，被勾选的路由立即进入策略表', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  const prev = process.env.DSH_PROFILE_DIR
+  const dir = mkdtempSync(join(tmpdir(), 'hr-pick-'))
+  process.env.DSH_PROFILE_DIR = dir
+  try {
+    // 预先写一份「勾选云端」的选择表
+    writeFileSync(join(dir, 'dsh-headroom-fit.selection.json'),
+      JSON.stringify({ 'workbuddy/deepseek-v4.1-flash': true }), 'utf8')
+
+    const h = harness()
+    mod.apply(h.ctx, {})
+    await tick(1200)
+
+    const rep = mod.inspect()
+    const cloud = rep.rows.find(r => r.provider === 'workbuddy')
+    assert.equal(cloud.selected, true, '用户的显式选择必须优先于默认')
+    // 云端窗口 100 万，勾选后默认值本来就没影响，因此是 no-effect 而不是 injected。
+    // 关键是「勾选被尊重」：状态不再是 off，headroom 仍是默认值。
+    assert.equal(cloud.status, 'no-effect', '勾选生效但无需改值时标 no-effect')
+    assert.equal(cloud.headroom, 65536, '无影响时保持默认，不制造差异')
+
+    // 策略表里不含它——因为推导值等于默认值，写进去没有意义。
+    const policies = mod.currentPolicies().map(p => p.provider + '/' + p.model)
+    assert.ok(policies.includes('strata/local'), '本地那条仍然生效')
+
+    h.disposeAll()
+  } finally {
+    if (prev === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = prev
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('模型消失后，它的勾选记录被清理', async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  const prev = process.env.DSH_PROFILE_DIR
+  const dir = mkdtempSync(join(tmpdir(), 'hr-prune-'))
+  process.env.DSH_PROFILE_DIR = dir
+  const file = join(dir, 'dsh-headroom-fit.selection.json')
+  try {
+    // 目录里有一个已经不存在的模型
+    writeFileSync(file, JSON.stringify({
+      'gone-provider/removed-model': true,
+      'workbuddy/deepseek-v4.1-flash': true,
+    }), 'utf8')
+
+    const h = harness()
+    mod.apply(h.ctx, {})
+    await tick(1200)
+
+    const saved = JSON.parse(readFileSync(file, 'utf8'))
+    assert.equal(saved['gone-provider/removed-model'], undefined, '不存在的模型必须从选择表里删掉')
+    assert.equal(saved['workbuddy/deepseek-v4.1-flash'], true, '仍存在的模型必须保留')
+
+    h.disposeAll()
+  } finally {
+    if (prev === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = prev
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('模型清单读取失败的 provider 不清空它的勾选', async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  const prev = process.env.DSH_PROFILE_DIR
+  const dir = mkdtempSync(join(tmpdir(), 'hr-keep-'))
+  process.env.DSH_PROFILE_DIR = dir
+  const file = join(dir, 'dsh-headroom-fit.selection.json')
+  try {
+    writeFileSync(file, JSON.stringify({ 'workbuddy/deepseek-v4.1-flash': true }), 'utf8')
+
+    const h = harness()
+    // 让 workbuddy 的 listModels 抛错（模拟冷启动目录还没就绪）
+    h.ctx.llm.listModels = async (p) => {
+      if (p === 'workbuddy') throw new Error('catalog not ready')
+      return [{ id: 'local' }]
+    }
+    mod.apply(h.ctx, {})
+    await tick(1200)
+
+    const saved = JSON.parse(readFileSync(file, 'utf8'))
+    assert.equal(saved['workbuddy/deepseek-v4.1-flash'], true, '读取失败不等于模型消失，不能清掉用户的选择')
+
+    h.disposeAll()
+  } finally {
+    if (prev === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = prev
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('输出预留占满窗口时标记 invalid 而不是返回负数阈值', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const prev = process.env.DSH_PROFILE_DIR
+  const dir = mkdtempSync(join(tmpdir(), 'hr-inv-'))
+  process.env.DSH_PROFILE_DIR = dir
+  try {
+    const h = harness()
+    h.ctx.llm.resolveModelInfo = async (p) => p === 'strata'
+      ? { context: { contextWindow: 16000 }, defaultMaxTokens: 16384 }
+      : { context: { contextWindow: CLOUD_W } }
+    mod.apply(h.ctx, {})
+    await tick(1200)
+
+    const row = mod.inspect().rows.find(r => r.provider === 'strata')
+    assert.equal(row.status, 'invalid')
+    assert.equal(row.threshold, null, '不能返回负数或零阈值')
+    assert.match(row.reason, /消息预算/)
+
+    const policies = mod.currentPolicies().map(p => p.provider + '/' + p.model)
+    assert.ok(!policies.includes('strata/local'), '无效路由不能进策略表')
+    h.disposeAll()
+  } finally {
+    if (prev === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = prev
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

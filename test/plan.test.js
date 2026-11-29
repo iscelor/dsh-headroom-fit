@@ -112,6 +112,7 @@ test('planRoute 对真实本地路由给出注入结论', () => {
     defaultMaxTokens: 16384,
     thresholdRatio: 0.8,
     defaultHeadroom: 65536,
+    selected: true,
   })
   assert.equal(row.status, 'injected')
   assert.equal(row.headroomSource, 'derived')
@@ -123,7 +124,22 @@ test('planRoute 对真实本地路由给出注入结论', () => {
   assert.match(row.reason, /55705/)
 })
 
-test('planRoute 对真实在线路由给出保持默认的结论', () => {
+test('planRoute 未勾选时完全不处理', () => {
+  const row = planRoute({
+    provider: 'strata',
+    model: 'local',
+    contextWindow: 131072,
+    defaultMaxTokens: 16384,
+    thresholdRatio: 0.8,
+    defaultHeadroom: 65536,
+    selected: false,
+  })
+  assert.equal(row.status, 'off')
+  assert.equal(row.headroom, 65536, '未勾选时保持 DSH 默认')
+  assert.equal(row.threshold, 49152)
+})
+
+test('planRoute 勾选了但默认值无影响时标 no-effect', () => {
   const row = planRoute({
     provider: 'workbuddy',
     model: 'deepseek-v4.1-flash',
@@ -131,8 +147,9 @@ test('planRoute 对真实在线路由给出保持默认的结论', () => {
     defaultMaxTokens: undefined,
     thresholdRatio: 0.8,
     defaultHeadroom: 65536,
+    selected: true,
   })
-  assert.equal(row.status, 'default')
+  assert.equal(row.status, 'no-effect')
   assert.equal(row.headroomSource, 'default')
   assert.equal(row.headroom, 65536, '不需要介入时应沿用 DSH 默认，不制造差异')
   assert.equal(row.threshold, 800000)
@@ -177,6 +194,7 @@ test('planRoute 尊重预设里读到的非默认比例', () => {
     defaultMaxTokens: 16384,
     thresholdRatio: 0.7,
     defaultHeadroom: 65536,
+    selected: true,
   })
   // B* = round(131072 * 0.3) - 16384 = 39322 - 16384 = 22938
   assert.equal(row.headroom, 22938)
@@ -193,6 +211,7 @@ test('planRoute 的 headroom 下限为 0 且阈值仍可计算', () => {
     defaultMaxTokens: 16384,
     thresholdRatio: 0.8,
     defaultHeadroom: 65536,
+    selected: true,
   })
   assert.equal(row.headroom, 0)
   assert.equal(row.threshold, 16384)
@@ -207,9 +226,19 @@ test('planRoute 派生值总是不劣于默认值', () => {
   for (const [W, O] of cases) {
     const row = planRoute({
       provider: 'p', model: 'm', contextWindow: W, defaultMaxTokens: O,
-      thresholdRatio: 0.8, defaultHeadroom: 65536,
+      thresholdRatio: 0.8, defaultHeadroom: 65536, selected: true,
     })
     const withDefault = thresholdFor(W, O, 65536, 0.8)
     assert.ok(row.threshold >= withDefault, `W=${W} O=${O}：生效阈值不应低于沿用默认值时的阈值`)
   }
+})
+
+test('planRoute 输出预留占满窗口时标 invalid', () => {
+  const row = planRoute({
+    provider: 'p', model: 'm', contextWindow: 16000, defaultMaxTokens: 16384,
+    thresholdRatio: 0.8, defaultHeadroom: 65536, selected: true,
+  })
+  assert.equal(row.status, 'invalid')
+  assert.equal(row.threshold, null, '不能返回负数阈值')
+  assert.match(row.reason, /没有消息预算/)
 })

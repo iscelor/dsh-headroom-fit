@@ -20,7 +20,9 @@ DSH 压缩的触发阈值是：
 
 ## 插件做什么
 
-只改**本地模型**的余量，云端不碰。
+每条路由前面有个勾选框，**你勾哪条就处理哪条**。
+
+勾上后按真实窗口重算余量：
 
 ```
 余量 = round(窗口 × 0.2) − 输出预留      （下限 0）
@@ -28,8 +30,10 @@ DSH 压缩的触发阈值是：
 
 131072 窗口 + 16384 输出 → 余量 **9830**，阈值 **104857（80.0%）**。
 
-云端为什么不管：窗口大到默认值本来就不影响，改它没有意义。判断依据是 provider 的
-`baseURL`——回环、私网、`.local` 算本地。
+默认给一个起点：**本地模型勾上，云端不勾**。你可以随时改，改完立即生效并记在
+`<profile>/dsh-headroom-fit.selection.json` 里，重启后还在。
+
+模型增删会自动反映：面板每次打开都重新扫描；已经不存在的模型，它的勾选记录会被清掉。
 
 ## 怎么生效
 
@@ -38,9 +42,19 @@ DSH 压缩的触发阈值是：
 
 ## 面板
 
-设置 → **压缩余量**，显示每条路由的窗口、输出预留、余量、阈值和判定理由。
+设置 → **压缩余量**。每行一个勾选框，加若干列：窗口、输出预留、余量、阈值、状态、判定理由。
 
 每格下方标注来源：`适配器`（模型自己报的）、`未配置`、`推导`（插件算的）、`DSH 默认`。
+
+状态含义：
+
+| 状态 | 含义 |
+|---|---|
+| 注入 | 已勾选，且真的改了 |
+| 勾选但无需改 | 已勾选，但默认值本来就没影响，保持不动 |
+| 未勾选 | 不处理，保持 DSH 默认 |
+| 不可用 | 输出预留已占满窗口，DSH 会拒绝压缩 |
+| 未知 | 拿不到模型信息 |
 
 ## 安装
 
@@ -56,7 +70,7 @@ Copy-Item -Recurse . "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-he
 
 ## 用法
 
-装好即生效，不需要选任何东西。想关掉就在插件列表里禁用。
+装好即生效。打开设置 → 压缩余量，勾选你想处理的模型。
 
 ## 诊断
 
@@ -67,19 +81,16 @@ Copy-Item -Recurse . "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-he
   "ok": true,
   "applied": [{ "preset": "standard", "backend": "...", "injected": 1 }],
   "rows": [
-    { "provider": "strata", "model": "local", "isLocal": true,
+    { "provider": "strata", "model": "local", "isLocal": true, "selected": true,
       "headroom": 9830, "threshold": 104857, "status": "injected" }
   ]
 }
 ```
 
-`status` 有四种：`injected`（已改写）、`default`（本地但不需要改）、`cloud`（云端跳过）、
-`unknown`（拿不到模型信息）。
-
 ## 已知限制
 
 - **已开的会话不跟随。** 改了参数要开新会话才生效。
-- 拿不到 provider 地址时按**云端**处理，不猜它是本地。
+- 拿不到 provider 地址时按**云端**处理，默认不勾选（你可以手动勾）。
 - 某些适配器不声明 `defaultMaxTokens`，此时输出预留按 0 算（与 DSH 一致）。
 - 启动早期 loader 可能还没就绪，插件会自动重试几次。
 
@@ -89,7 +100,7 @@ Copy-Item -Recurse . "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-he
 node --test
 ```
 
-28 项，覆盖阈值公式、边界情况、本地/云端判定、预设改写、诊断文件。
+37 项，覆盖阈值公式、边界情况、本地/云端判定、勾选与持久化、模型增删、预设改写、诊断文件。
 
 ## 许可
 
