@@ -95,19 +95,36 @@ Copy-Item -Recurse . "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-he
 - **已开会话不跟随。** DSH 的语义是已有 Agent 保留其启动时的预设版本，
   改了参数要开新会话才生效。
 - 派生预设 id 固定为 `<源预设>+`，内容随每次同步重建（先注册新的再注销旧的）。
+  同步是串行的：同一时刻只跑一个，期间到来的请求合并成一次补跑。
 - 某些适配器不声明 `defaultMaxTokens`（例如 `dsh-connect-workbuddy`），
   此时输出预留显示「未配置」并取 0——这是与 DSH 一致的诚实结果，不是缺失猜算。
 - `listModels` 在冷启动瞬间可能返回空（目录还没填充），此时该 provider 显示
   「模型清单读取失败」，下一次 `llm/adapters-updated` 会自动补上。
 
+## 与其他压缩插件共存
+
+`dsh-live-compact` 之类会接管压缩后端的插件，会在预设加载时把
+`@deepseek-ai/dsh-compaction-basic` **就地换成自己的引擎**。本插件因此按**结构**
+定位后端行（`isolate.compaction: true` 的 `cordis:group` 里的第一个插件行），
+而不是只认 stock 包名；包名匹配只用于在同组多候选里优先挑 stock。
+
+实测两者叠用的结果：`dsh-live-compact` 用浅合并写回引擎配置，
+`modelPolicies` 作为未知字段被原样保留，而 DSH 的精确路由匹配优先级高于它补的
+全局 `headroomTokens`，所以本地那条路由仍然拿到推导值。**不会互相覆盖。**
+
 ## 自检
 
 ```powershell
-node --test test/
+node --test
 ```
 
-覆盖：阈值公式与手算逐例对齐、推导值边界（负值归零、窗口过小）、
-判据在分界点两侧的翻转、以及「默认 65536 是否已生效」的边界用例。
+两套共 27 项：
+
+- `test/plan.test.js`（17 项）：阈值公式与手算逐例对齐、推导值边界（负值归零、
+  窗口过小）、判据在分界点两侧的翻转、「默认 65536 是否已生效」的边界用例。
+- `test/integration.test.js`（10 项）：结构匹配（stock / live-compact / 任意第三方
+  后端名）、并发同步不撞 Duplicate、连续触发收敛、禁用后注销、缺少压缩组时的
+  明确报错，以及两条防回归断言（不再声明 `ui-slots`、不再有假开关）。
 
 ## 许可
 
