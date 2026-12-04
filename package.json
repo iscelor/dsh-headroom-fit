@@ -1,6 +1,6 @@
 {
   "name": "dsh-headroom-fit",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "为 DeepSeek Harness 按真实窗口重算压缩余量（headroomTokens），逐模型勾选，应用到会话使用的压缩后端。",
   "type": "module",
   "main": "./lib/index.js",

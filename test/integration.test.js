@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { pathToFileURL } from 'node:url'
 import { apply } from '../lib/index.js'
 
 const policy = { provider: 'strata', model: 'local', headroomTokens: 9830, maxTokens: 16384 }
@@ -14,6 +15,9 @@ class BasicCompactionEngine {
     this.ctx = { effect() {} }
   }
 }
+
+class SpineCompactionEngine extends BasicCompactionEngine {}
+class OtherCompactionEngine extends BasicCompactionEngine {}
 
 function setup({ cached, picks = {}, enabled = true } = {}) {
   const previous = process.env.DSH_PROFILE_DIR
@@ -27,6 +31,7 @@ function setup({ cached, picks = {}, enabled = true } = {}) {
   const engines = new Map()
   let handler
   let admission
+  let closed = false
   const llm = {
     listProviders: () => [{ id: 'strata' }, { id: 'cloud' }],
     listModels: async () => [{ id: 'local' }],
@@ -66,7 +71,12 @@ function setup({ cached, picks = {}, enabled = true } = {}) {
       await handler(req, { writeHead(code) { status = code }, end(text) { body = JSON.parse(text) } })
       return { status, body }
     },
-    close() { dispose.forEach((fn) => fn()); rmSync(profile, { recursive: true, force: true }) },
+    close() {
+      if (closed) return
+      closed = true
+      dispose.forEach((fn) => fn())
+      rmSync(profile, { recursive: true, force: true })
+    },
   }
 }
 
@@ -87,6 +97,62 @@ test('the selected preset uses its mounted engine and each backend retains its s
   assert.equal(report.rows.find((row) => row.provider === 'cloud').selected, false)
 })
 
+test('Live Compact gets the existing selection; the panel distinguishes previews from applied routes', async (t) => {
+  const h = setup({ picks: { 'strata/local': true } })
+  t.after(h.close)
+  const live = new SpineCompactionEngine()
+  const original = live.config
+  const unknown = new OtherCompactionEngine()
+  h.engines.set('standard', live)
+  h.engines.set('unknown', unknown)
+  const row = (report, provider) => report.rows.find((r) => r.provider === provider)
+
+  const preview = row((await h.request('GET')).body, 'strata')
+  assert.equal(preview.threshold, 104857)
+  assert.deepEqual(preview.appliedTo, [])
+  assert.deepEqual((await h.step('unknown')).modelPolicies, [])
+  assert.deepEqual((await h.step('standard', 'agent/request-error')).modelPolicies, [policy])
+  const after = (await h.request('GET')).body
+  assert.deepEqual(row(after, 'strata').appliedTo, [
+    { preset: 'standard', backend: 'live-compact', headroom: 9830, threshold: 104857 },
+  ])
+  assert.deepEqual(row(after, 'cloud').appliedTo, [])
+  const off = await h.request('POST', { key: 'strata/local', selected: false })
+  assert.deepEqual(row(off.body, 'strata').appliedTo, [])
+  assert.equal(live.config, original)
+})
+
+test('Live Compact unload keeps unrelated changes and restores only its owned policy', async (t) => {
+  const h = setup()
+  t.after(h.close)
+  const existing = { provider: 'strata', model: 'local', headroomTokens: 32000 }
+  const live = new SpineCompactionEngine([existing])
+  h.engines.set('standard', live)
+  await h.step('standard')
+  const foreign = { provider: 'cloud', model: 'local', maxTokens: 42 }
+  live.config = Object.freeze({ ...live.config, retainTokens: 1234, modelPolicies: [...live.config.modelPolicies, foreign] })
+  h.close()
+  assert.equal(live.config.retainTokens, 1234)
+  assert.deepEqual(live.config.modelPolicies, [existing, foreign])
+})
+
+test('replacement instances receive the strategy after the old engine is disposed', async (t) => {
+  const h = setup()
+  t.after(h.close)
+  const old = new SpineCompactionEngine()
+  let disposeEngine
+  old.ctx.effect = (fn) => { disposeEngine = fn() }
+  h.engines.set('standard', old)
+  await h.step('standard')
+  disposeEngine()
+  h.engines.set('standard', new SpineCompactionEngine([], 0.75))
+  assert.deepEqual((await h.step('standard')).modelPolicies, [{ ...policy, headroomTokens: 16384 }])
+  const report = (await h.request('GET')).body
+  assert.deepEqual(report.rows.find((r) => r.provider === 'strata').appliedTo, [
+    { preset: 'standard', backend: 'live-compact', headroom: 16384, threshold: 98304 },
+  ])
+})
+
 test('changing selection restores the original overrides immediately and persists the choice', async (t) => {
   const h = setup()
   t.after(h.close)
@@ -101,6 +167,48 @@ test('changing selection restores the original overrides immediately and persist
   assert.deepEqual(JSON.parse(readFileSync(h.selection)), { 'strata/local': false })
   await h.request('POST', { selection: { 'strata/local': true } })
   assert.deepEqual(engine.config.modelPolicies, [policy])
+})
+
+const installedEngine = process.env.DSH_HEADROOM_FIT_SMOKE_ENGINE
+
+test('installed Live Compact uses the updated threshold on the real DSH pressure path', { skip: !installedEngine }, async (t) => {
+  const { default: Engine } = await import(pathToFileURL(installedEngine).href)
+  const h = setup()
+  t.after(h.close)
+  let pressure = 0
+  let reached = 0
+  const ctx = {
+    llm: h.llm,
+    get: (key) => key === 'toolResultPruner' ? {
+      pruneSession() {
+        reached++
+        pressure = 0 // Stop before selecting a summary range or calling any model.
+      },
+    } : undefined,
+    effect() {},
+    reflect: { provide() {} },
+    tokenMeter: { measure: () => ({ totalTokens: pressure }) },
+  }
+  const engine = new Engine(ctx, { auto: false }, undefined, { deferActivation: true })
+  const header = { config: { provider: 'strata', model: 'local' } }
+  const agent = { session: { seq: 0 } }
+  const check = async (tokens, expected) => {
+    pressure = tokens
+    const before = reached
+    assert.equal(await engine.compactPressure(agent, header, new AbortController().signal, false), null)
+    assert.equal(reached - before, expected, `pressure ${tokens}`)
+  }
+
+  await check(49151, 0)
+  await check(49152, 1)
+  h.engines.set('standard', engine)
+  await h.step('standard')
+  assert.deepEqual(engine.config.modelPolicies, [policy])
+  await check(49152, 0)
+  await check(104856, 0)
+  await check(104857, 1)
+  await h.request('POST', { key: 'strata/local', selected: false })
+  await check(49152, 1)
 })
 
 test('a failed model listing retains cached capacity and the existing selection', async (t) => {
