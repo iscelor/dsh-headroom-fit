@@ -19,7 +19,7 @@ class BasicCompactionEngine {
 class SpineCompactionEngine extends BasicCompactionEngine {}
 class OtherCompactionEngine extends BasicCompactionEngine {}
 
-function setup({ cached, picks = {}, enabled = true } = {}) {
+function setup({ cached, picks = {}, enabled = true, root, fallbackEngine, output = 16384 } = {}) {
   const previous = process.env.DSH_PROFILE_DIR
   const profile = mkdtempSync(join(tmpdir(), 'headroom-'))
   process.env.DSH_PROFILE_DIR = profile
@@ -35,9 +35,10 @@ function setup({ cached, picks = {}, enabled = true } = {}) {
   const llm = {
     listProviders: () => [{ id: 'strata' }, { id: 'cloud' }],
     listModels: async () => [{ id: 'local' }],
-    resolveModelInfo: async () => ({ context: { contextWindow: 131072 }, defaultMaxTokens: 16384 }),
+    resolveModelInfo: async () => ({ context: { contextWindow: 131072 }, defaultMaxTokens: output }),
   }
   const ctx = {
+    root,
     llm,
     loader: { entries: () => [{ options: { config: { providers: { strata: { baseURL: 'http://127.0.0.1:8080/v1' } } } } }] },
     agentPresets: {
@@ -59,8 +60,8 @@ function setup({ cached, picks = {}, enabled = true } = {}) {
   else process.env.DSH_PROFILE_DIR = previous
   return {
     llm, engines, selection, hooks,
-    async step(preset, event = 'agent/pre-step') {
-      return hooks.get(event).fn({ agent: { preset, ctx: { preset, get() {} } } }, () => engines.get(preset)?.config)
+    async step(preset, event = 'agent/pre-step', next = () => engines.get(preset)?.config) {
+      return hooks.get(event).fn({ agent: { preset, ctx: { preset, get: () => fallbackEngine?.() } } }, next)
     },
     async request(method, data, admit) {
       admission = admit
@@ -114,12 +115,58 @@ test('Live Compact gets the existing selection; the panel distinguishes previews
   assert.deepEqual((await h.step('standard', 'agent/request-error')).modelPolicies, [policy])
   const after = (await h.request('GET')).body
   assert.deepEqual(row(after, 'strata').appliedTo, [
-    { preset: 'standard', backend: 'live-compact', headroom: 9830, threshold: 104857 },
+    { scope: 'preset', preset: 'standard', backend: 'live-compact', headroom: 9830, threshold: 104857 },
   ])
   assert.deepEqual(row(after, 'cloud').appliedTo, [])
   const off = await h.request('POST', { key: 'strata/local', selected: false })
   assert.deepEqual(row(off.body, 'strata').appliedTo, [])
   assert.equal(live.config, original)
+})
+
+test('host and preset receive independent overlays before routing continues and both restore on deselection', async (t) => {
+  const host = new SpineCompactionEngine([], 0.75)
+  const preset = new SpineCompactionEngine()
+  const hostBase = host.config
+  const presetBase = preset.config
+  const h = setup({ root: { get: () => host }, output: 8192 })
+  t.after(h.close)
+  h.engines.set('unrestricted', preset)
+  const expected = { ...policy, maxTokens: 8192 }
+  await h.step('unrestricted', 'agent/request', () => {
+    assert.deepEqual(host.config.modelPolicies, [{ ...expected, headroomTokens: 24576 }])
+    assert.deepEqual(preset.config.modelPolicies, [{ ...expected, headroomTokens: 18022 }])
+  })
+  const report = (await h.request('GET')).body
+  assert.deepEqual(report.rows.find((r) => r.provider === 'strata').appliedTo, [
+    { scope: 'host', backend: 'live-compact', headroom: 24576, threshold: 98304 },
+    { scope: 'preset', preset: 'unrestricted', backend: 'live-compact', headroom: 18022, threshold: 104857 },
+  ])
+  assert.deepEqual(report.rows.find((r) => r.provider === 'cloud').appliedTo, [])
+  await h.request('POST', { key: 'strata/local', selected: false })
+  assert.equal(host.config, hostBase)
+  assert.equal(preset.config, presetBase)
+})
+
+test('host aliases through fresh Cordis proxies install only one overlay and unload cleanly', async (t) => {
+  const host = new BasicCompactionEngine()
+  const original = host.config
+  let subscriptions = 0
+  host.ctx.effect = () => { subscriptions++ }
+  const proxy = () => new Proxy(host, {
+    get: (target, prop, receiver) => prop === Symbol.for('cordis.original') ? target : Reflect.get(target, prop, receiver),
+  })
+  const h = setup({ root: { get: proxy }, fallbackEngine: proxy })
+  t.after(h.close)
+  await h.step('standard')
+  await h.step('standard', 'agent/request-error')
+  assert.equal(subscriptions, 1)
+  assert.deepEqual(host.config.modelPolicies, [policy])
+  const report = (await h.request('GET')).body
+  assert.deepEqual(report.rows.find((r) => r.provider === 'strata').appliedTo, [
+    { scope: 'host', backend: 'basic', headroom: 9830, threshold: 104857 },
+  ])
+  h.close()
+  assert.equal(host.config, original)
 })
 
 test('Live Compact unload keeps unrelated changes and restores only its owned policy', async (t) => {
@@ -149,7 +196,7 @@ test('replacement instances receive the strategy after the old engine is dispose
   assert.deepEqual((await h.step('standard')).modelPolicies, [{ ...policy, headroomTokens: 16384 }])
   const report = (await h.request('GET')).body
   assert.deepEqual(report.rows.find((r) => r.provider === 'strata').appliedTo, [
-    { preset: 'standard', backend: 'live-compact', headroom: 16384, threshold: 98304 },
+    { scope: 'preset', preset: 'standard', backend: 'live-compact', headroom: 16384, threshold: 98304 },
   ])
 })
 
@@ -171,13 +218,20 @@ test('changing selection restores the original overrides immediately and persist
 
 const installedEngine = process.env.DSH_HEADROOM_FIT_SMOKE_ENGINE
 
-test('installed Live Compact uses the updated threshold on the real DSH pressure path', { skip: !installedEngine }, async (t) => {
+test('installed Live Compact honors the new pressure threshold on both host and preset', { skip: !installedEngine }, async (t) => {
   const { default: Engine } = await import(pathToFileURL(installedEngine).href)
-  const h = setup()
+  let host
+  let root = { get: () => host }
+  if (process.versions.electron && process.resourcesPath) {
+    const cordis = join(process.resourcesPath, 'app.asar/dsh/node_modules/@deepseek-ai/cordis/lib/index.js')
+    const { Context } = await import(pathToFileURL(cordis).href)
+    root = new Context()
+  }
+  const h = setup({ root, output: 8192 })
   t.after(h.close)
   let pressure = 0
   let reached = 0
-  const ctx = {
+  const makeEngine = () => new Engine({
     llm: h.llm,
     get: (key) => key === 'toolResultPruner' ? {
       pruneSession() {
@@ -188,27 +242,33 @@ test('installed Live Compact uses the updated threshold on the real DSH pressure
     effect() {},
     reflect: { provide() {} },
     tokenMeter: { measure: () => ({ totalTokens: pressure }) },
-  }
-  const engine = new Engine(ctx, { auto: false }, undefined, { deferActivation: true })
-  const header = { config: { provider: 'strata', model: 'local' } }
+  }, { auto: false }, undefined, { deferActivation: true })
+  host = makeEngine()
+  root.reflect?.provide('compaction', host)
+  const preset = makeEngine()
+  h.engines.set('unrestricted', preset)
+  const header = { config: { provider: 'strata', model: 'local', maxTokens: 8192 } }
   const agent = { session: { seq: 0 } }
-  const check = async (tokens, expected) => {
+  const check = async (engine, tokens, expected) => {
     pressure = tokens
     const before = reached
     assert.equal(await engine.compactPressure(agent, header, new AbortController().signal, false), null)
     assert.equal(reached - before, expected, `pressure ${tokens}`)
   }
 
-  await check(49151, 0)
-  await check(49152, 1)
-  h.engines.set('standard', engine)
-  await h.step('standard')
-  assert.deepEqual(engine.config.modelPolicies, [policy])
-  await check(49152, 0)
-  await check(104856, 0)
-  await check(104857, 1)
+  for (const engine of [host, preset]) {
+    await check(engine, 57343, 0)
+    await check(engine, 57344, 1)
+  }
+  await h.step('unrestricted', 'agent/pre-step', async () => {
+    for (const engine of [host, preset]) {
+      assert.deepEqual(engine.config.modelPolicies, [{ ...policy, headroomTokens: 18022, maxTokens: 8192 }])
+      for (const tokens of [57344, 59917, 104856]) await check(engine, tokens, 0)
+      await check(engine, 104857, 1)
+    }
+  })
   await h.request('POST', { key: 'strata/local', selected: false })
-  await check(49152, 1)
+  for (const engine of [host, preset]) await check(engine, 57344, 1)
 })
 
 test('a failed model listing retains cached capacity and the existing selection', async (t) => {
