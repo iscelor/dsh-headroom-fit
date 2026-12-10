@@ -19,6 +19,16 @@ DSH 的自动压缩阈值为 `floor(min(窗口 × 阈值比例, 窗口 − 输�
 
 模型清单会随适配器和设置更新，也可打开面板刷新。地址缺失的模型按云端处理。模型清单暂时读不到时会保留已知容量，手动勾选保存在 profile 的 `dsh-headroom-fit.selection.json`，模型容量缓存保存在 `dsh-headroom-fit.policies.json`。
 
+## OPS 自动接入
+
+在 **设置 → 压缩余量 → OPS 自动接入** 打开开关（默认关闭）。这是独立选项，不影响压缩余量设置。只有当前 profile 正在运行兼容的 `dsh-ops`，才会检查实际注册的预设。
+
+- 给尚未接入的自定义预设补上常驻 OPS 文件工具；宿主用 Native 就接 Native，用 PTC 就接 PTC。保留官方工具和 PowerShell，不新增 Bash 或扩展工具目录。
+- 跳过 OPS 自带模式、已手动绑定或停用的预设，以及加载失败或执行器类型不明确的预设。新增和删除在收到宿主通知后同步，没有通知时约 20 秒内复查。关闭开关或卸载 OPS 会撤掉自动绑定，不动手动配置。
+- 「已挂载／待验证」只表示绑定存在；设置页在对应预设有已打开的会话时，调用 OPS 诊断确认文件工具是否可用。通过后才显示「已验证」，不启动会话或调用模型。
+
+只在 profile 中的 `dsh-headroom-fit.ops.json` 保存开关，不保存预设名单、不改预设或 OPS 配置。不把 OPS 加为依赖；缺少兼容的预设清单或集成接口时，此功能闲置，压缩余量照常工作。
+
 ## 安装
 
 把插件安装到 DSH profile 的 `node_modules`，将 `dsh-headroom-fit` 加入该 profile 的 `package.json` 中的 `dsh.profile.bundles`，然后重启 DSH。

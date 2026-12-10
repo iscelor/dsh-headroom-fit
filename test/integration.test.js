@@ -29,7 +29,7 @@ function setup({ cached, picks = {}, enabled = true, root, fallbackEngine, outpu
   const hooks = new Map()
   const dispose = []
   const engines = new Map()
-  let handler
+  const handlers = new Map()
   let admission
   let closed = false
   const llm = {
@@ -50,7 +50,7 @@ function setup({ cached, picks = {}, enabled = true, root, fallbackEngine, outpu
     inject(_services, fn) {
       fn({
         effect: (init) => init(),
-        webServer: { register: (route) => { handler = route.handler } },
+        webServer: { register: (route) => { handlers.set(route.path, route.handler) } },
         connection: { admit: () => typeof admission === 'function' ? admission() : admission },
       })
     },
@@ -59,17 +59,18 @@ function setup({ cached, picks = {}, enabled = true, root, fallbackEngine, outpu
   if (previous === undefined) delete process.env.DSH_PROFILE_DIR
   else process.env.DSH_PROFILE_DIR = previous
   return {
-    llm, engines, selection, hooks,
+    llm, engines, selection, hooks, profile,
     async step(preset, event = 'agent/pre-step', next = () => engines.get(preset)?.config) {
       return hooks.get(event).fn({ agent: { preset, ctx: { preset, get: () => fallbackEngine?.() } } }, next)
     },
-    async request(method, data, admit) {
+    async request(method, data, admit, path = 'report') {
       admission = admit
       const req = Readable.from(data === undefined ? [] : [Buffer.from(JSON.stringify(data))])
       req.method = method
       let status
       let body
-      await handler(req, { writeHead(code) { status = code }, end(text) { body = JSON.parse(text) } })
+      req.headers = {}
+      await handlers.get(`/dsh-headroom-fit/${path}`)(req, { writeHead(code) { status = code }, end(text) { body = JSON.parse(text) } })
       return { status, body }
     },
     close() {
@@ -80,6 +81,27 @@ function setup({ cached, picks = {}, enabled = true, root, fallbackEngine, outpu
     },
   }
 }
+
+test('separate OPS endpoint admits requests and persists only the opt-in', async (t) => {
+  const h = setup({ enabled: false })
+  t.after(h.close)
+  const request = (method, data, admit) => h.request(method, data, admit, 'ops')
+  assert.deepEqual((await request('GET')).body, { enabled: false, state: 'off', rows: [] })
+  assert.equal((await request('POST', { enabled: true }, { rejection: 401 })).status, 401)
+  assert.equal((await request('POST', { enabled: true }, { rejection: { status: 403 } })).status, 403)
+  assert.equal((await request('POST', { enabled: 'yes' })).status, 400)
+  assert.equal((await request('POST', { enabled: true, presets: [] })).status, 400)
+  assert.equal((await request('DELETE')).status, 405)
+  const on = await request('POST', { enabled: true })
+  assert.equal(on.status, 200)
+  assert.equal(on.body.enabled, true)
+  assert.equal(on.body.state, 'missing')
+  const path = join(h.profile, 'dsh-headroom-fit.ops.json')
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { enabled: true })
+  assert.deepEqual((await request('POST', { enabled: false })).body, { enabled: false, state: 'off', rows: [] })
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { enabled: false })
+  assert.equal((await h.request('GET')).body.enabled, false)
+})
 
 test('the selected preset uses its mounted engine and each backend retains its settings', async (t) => {
   const h = setup()
